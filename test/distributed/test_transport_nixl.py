@@ -4,8 +4,10 @@ import asyncio
 import gc
 import json
 import threading
+import unittest
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -15,7 +17,7 @@ from transport_test_utils import TransportTestMixin
 
 import torch
 import torch.distributed as dist
-from torch.distributed._transport import new_transport, wait_all
+from torch.distributed._transport import _api, new_transport, wait_all
 from torch.distributed._transport.nixl import _transport as _nixl
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -106,7 +108,7 @@ class _Agent:
     def register_memory(self, tensor, *, backends):
         if backends != list(self.backends):
             raise AssertionError("unexpected registration backend")
-        memory_type = "VRAM" if tensor.is_cuda else "DRAM"
+        memory_type = "DRAM" if tensor.device.type == "cpu" else "VRAM"
         descs = _RegistrationDescriptors(tensor, memory_type)
         self.registrations.append(descs)
         return descs
@@ -122,20 +124,21 @@ class _Agent:
     def initialize_xfer(self, operation, local, remote, remote_agent, *, backends):
         if backends != list(self.backends):
             raise AssertionError("unexpected transfer backend")
-        address, length, device_id = remote.entries[0]
+        if [e[1] for e in local.entries] != [e[1] for e in remote.entries]:
+            raise RuntimeError("descriptor lists do not match")
         registered = self.remote_metadata.get(remote_agent, set())
-        if not any(
-            start <= address
-            and address + length <= start + registered_length
-            and device_id == registered_device
-            and remote.memory_type == memory_type
-            for start, registered_length, registered_device, memory_type in registered
-        ):
-            raise RuntimeError("remote memory is absent from NIXL metadata")
+        for address, length, device_id in remote.entries:
+            if not any(
+                start <= address
+                and address + length <= start + registered_length
+                and device_id == registered_device
+                and remote.memory_type == memory_type
+                for start, registered_length, registered_device, memory_type in registered
+            ):
+                raise RuntimeError("remote memory is absent from NIXL metadata")
         return _Transfer(operation, local, remote, remote_agent)
 
-    def _view(self, descs):
-        address, length, _ = descs.entries[0]
+    def _view(self, address, length):
         for registration in self.registrations:
             tensor = registration.tensor
             offset = address - tensor.data_ptr()
@@ -150,12 +153,15 @@ class _Agent:
         if self.transfer_state != "DONE":
             return self.transfer_state
         peer = self.agents[handle.remote_agent]
-        local = self._view(handle.local)
-        remote = peer._view(handle.remote)
-        if handle.operation == "WRITE":
-            remote.copy_(local.clone())
-        else:
-            local.copy_(remote.clone())
+        for (address, length, _), (remote_address, _, _) in zip(
+            handle.local.entries, handle.remote.entries
+        ):
+            local = self._view(address, length)
+            remote = peer._view(remote_address, length)
+            if handle.operation == "WRITE":
+                remote.copy_(local.clone())
+            else:
+                local.copy_(remote.clone())
         self._send_transfer_notification(handle)
         return "DONE"
 
@@ -217,6 +223,35 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         source = first.register_memory(tensor)
         target = second.register_memory(torch.zeros_like(tensor))
         return first, second, source, target.to_remote_buffer()
+
+    def test_device_restriction_follows_the_accelerator(self):
+        with (
+            patch.object(_nixl, "_load_backend", return_value=self.backend()),
+            patch.object(
+                torch.accelerator,
+                "current_accelerator",
+                return_value=torch.device("xpu"),
+            ),
+        ):
+            transport = new_transport("nixl", "xpu", plugin=self.plugin)
+            self.addCleanup(transport.close)
+            self.assertEqual(transport.device, torch.device("xpu"))
+            with self.assertRaisesRegex(RuntimeError, "failed to create transport"):
+                new_transport("nixl", "meta", plugin=self.plugin)
+
+    def test_device_restriction_without_an_accelerator(self):
+        with (
+            patch.object(_nixl, "_load_backend", return_value=self.backend()),
+            patch.object(torch.accelerator, "current_accelerator", return_value=None),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "failed to create transport"):
+                new_transport("nixl", "xpu", plugin=self.plugin)
+
+    @unittest.skipUnless(torch.xpu.is_available(), "requires an XPU")
+    def test_xpu_memory_is_registered_as_vram(self):
+        first, _, source, _ = self.registered_pair(torch.ones(8, device="xpu"))
+        self.assertEqual(source._registration.memory_type, "VRAM")
+        self.assertEqual(first._agent.registrations[0].memory_type, "VRAM")
 
     def test_unregister_invalidates_aliases_and_views(self):
         tensor = torch.ones(8)
@@ -953,6 +988,224 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         first.write(source.to_view(), remotes[0])
         self.assertEqual(targets[0], torch.arange(8, dtype=torch.uint8))
 
+    def test_batch_issues_one_request_per_group(self):
+        first, second = self.make_transport_pair()
+        with patch.object(_nixl, "_load_backend", return_value=self.backend()):
+            third = new_transport("nixl", agent_name="third", plugin=self.plugin)
+        self.addCleanup(third.close)
+        first.connect(third.bind())
+        sources = [torch.arange(8, dtype=torch.uint8) + 8 * i for i in range(2)]
+        dram, vram = (first.register_memory(s).to_view() for s in sources)
+        # Another local memory type needs a descriptor list, so a request, of its own.
+        vram._memory._registration.memory_type = "VRAM"
+        targets = [torch.zeros(8, dtype=torch.uint8) for _ in range(3)]
+        peers = (second, second, third)
+        memories = [p.register_memory(t) for p, t in zip(peers, targets)]
+        remotes = [memory.to_remote_buffer() for memory in memories]
+        agent = first._agent
+        load = patch.object(agent, "add_remote_agent", wraps=agent.add_remote_agent)
+        start = patch.object(agent, "initialize_xfer", wraps=agent.initialize_xfer)
+        with load as loads, start as starts:
+            # One request spans two registrations on second, each with its metadata.
+            first.write_batch(
+                [
+                    (dram[:4], remotes[0][4:]),
+                    (dram[4:], remotes[1][:4]),
+                    (vram[:4], remotes[0][:4]),
+                    (dram, remotes[2]),
+                    (vram[:0], remotes[1]),
+                ]
+            )
+        self.assertEqual(first._pending, {})
+        self.assertEqual(loads.call_count, 3)
+        requests = [
+            (call.args[3], call.args[1].memory_type, len(call.args[1].entries))
+            for call in starts.call_args_list
+        ]
+        expected = [("second", "DRAM", 2), ("second", "VRAM", 1), ("third", "DRAM", 1)]
+        self.assertEqual(requests, expected)
+        self.assertEqual(targets[0], torch.cat([sources[1][:4], sources[0][:4]]))
+        self.assertEqual(targets[1][:4], sources[0][4:])
+        self.assertEqual(targets[1][4:].count_nonzero(), 0)
+        self.assertEqual(targets[2], sources[0])
+
+    def test_pending_batch_retains_every_view(self):
+        first, second = self.make_transport_pair()
+        memories = [first.register_memory(torch.ones(8)) for _ in range(2)]
+        remote = second.register_memory(torch.zeros(16)).to_remote_buffer()
+        pairs = [(m.to_view(), remote[32 * i :]) for i, m in enumerate(memories)]
+        with patch.object(_Agent, "transfer_state", "PROC"):
+            work = first.write_batch(pairs, async_op=True)
+            with self.assertRaisesRegex(RuntimeError, "pending transfers"):
+                first.unregister_memory(memories[1])
+        work.wait()
+        first.unregister_memory(memories[1])
+
+    @parametrize("rejected", ["second", "third"])
+    def test_batch_rejected_request(self, rejected):
+        first, source, targets, remotes = self.connect_peers()
+        pairs = [(source.to_view(), remotes[0]), (source.to_view(), remotes[1])]
+        initialize = first._agent.initialize_xfer
+
+        def reject(operation, local, remote, remote_agent, **kwargs):
+            if remote_agent == rejected:
+                raise RuntimeError("initialize failed")
+            return initialize(operation, local, remote, remote_agent, **kwargs)
+
+        start = patch.object(first._agent, "initialize_xfer", side_effect=reject)
+        with start as starts:
+            if rejected == "second":
+                # Nothing started, so the batch raises at submission.
+                with self.assertRaisesRegex(RuntimeError, "initialize failed"):
+                    first.write_batch(pairs, async_op=True)
+            else:
+                # The started request finishes before the batch reports the error.
+                work = first.write_batch(pairs, async_op=True)
+                with self.assertRaisesRegex(RuntimeError, "initialize failed"):
+                    work.wait()
+                self.assertTrue(work.is_completed())
+        # Dispatch stops at the rejected request.
+        self.assertEqual(starts.call_count, 1 if rejected == "second" else 2)
+        written = torch.arange(8, dtype=torch.uint8) * (rejected == "third")
+        self.assertEqual(targets[0], written)
+        self.assertEqual(targets[1].count_nonzero(), 0)
+        self.assertEqual((first._transfers, first._pending), ({}, {}))
+
+    @parametrize("mode", ["raises", "error_state"])
+    def test_batch_transfer_error_stops_dispatch(self, mode):
+        first, source, targets, remotes = self.connect_peers()
+        pairs = [(source.to_view(), remotes[0]), (source.to_view(), remotes[1])]
+        agent = first._agent
+
+        def fail_transfer(handle, notif_msg=b""):
+            if mode == "raises":
+                raise RuntimeError("transfer failed")
+            return "ERR"
+
+        with (
+            patch.object(
+                agent, "initialize_xfer", wraps=agent.initialize_xfer
+            ) as starts,
+            patch.object(agent, "transfer", side_effect=fail_transfer) as transfers,
+            patch.object(
+                agent, "check_xfer_state", side_effect=["PROC", "DONE"]
+            ) as checks,
+        ):
+            work = first.write_batch(pairs, async_op=True)
+            # Group 0 was posted; group 1 must not be prepared or posted.
+            self.assertEqual(starts.call_count, 1)
+            self.assertEqual(transfers.call_count, 1)
+            expected = (
+                "transfer failed" if mode == "raises" else "NIXL transfer failed: ERR"
+            )
+            with self.assertRaisesRegex(RuntimeError, expected):
+                work.wait()
+        self.assertTrue(work.is_completed())
+        self.assertEqual(checks.call_count, 2 if mode == "raises" else 0)
+        self.assertEqual(agent.released, 1)
+        self.assertEqual(targets[1].count_nonzero(), 0)
+        self.assertEqual((first._transfers, first._pending), ({}, {}))
+
+    def test_batch_lock_wait_past_deadline_starts_nothing(self):
+        first, source, targets, remotes = self.connect_peers()
+        clock = SimpleNamespace(now=0.0)
+        clock.monotonic = lambda: clock.now
+        locked = first._locked
+
+        @contextmanager
+        def slow_lock(timeout):
+            # The lock is acquired only after the batch's deadline has passed.
+            clock.now = 1.0
+            with locked(timeout):
+                yield
+
+        agent = first._agent
+        start = patch.object(agent, "initialize_xfer", wraps=agent.initialize_xfer)
+        with (
+            patch.object(_api, "time", clock),
+            patch.object(first, "_locked", slow_lock),
+            start as starts,
+        ):
+            with self.assertRaisesRegex(TimeoutError, "before dispatch"):
+                first.write_batch([(source.to_view(), remotes[0])], timeout=0.5)
+        self.assertEqual(starts.call_count, 0)
+        self.assertEqual(targets[0].count_nonzero(), 0)
+        self.assertEqual((first._transfers, first._pending), ({}, {}))
+
+    def test_batch_deadline_checked_before_each_group(self):
+        first, source, targets, remotes = self.connect_peers()
+        pairs = [(source.to_view(), remotes[0]), (source.to_view(), remotes[1])]
+        clock = SimpleNamespace(now=0.0)
+        clock.monotonic = lambda: clock.now
+        agent = first._agent
+        initialize = agent.initialize_xfer
+
+        def expire_after_first(*args, **kwargs):
+            handle = initialize(*args, **kwargs)
+            clock.now = 1.0
+            return handle
+
+        with (
+            patch.object(_api, "time", clock),
+            patch.object(
+                agent, "initialize_xfer", side_effect=expire_after_first
+            ) as starts,
+            patch.object(agent, "transfer_state", "PROC"),
+        ):
+            work = first.write_batch(pairs, async_op=True, timeout=0.5)
+            self.assertEqual(starts.call_count, 1)
+            self.assertFalse(work.is_completed())
+        with self.assertRaisesRegex(TimeoutError, "before dispatch"):
+            work.wait()
+        self.assertTrue(work.is_completed())
+        self.assertEqual(targets[1].count_nonzero(), 0)
+        self.assertEqual((first._transfers, first._pending), ({}, {}))
+
+        # Each group gets the remaining time rather than the initial timeout.
+        clock.now = 0.0
+
+        def advance_per_group(*args, **kwargs):
+            clock.now += 0.3
+            return initialize(*args, **kwargs)
+
+        with (
+            patch.object(_api, "time", clock),
+            patch.object(agent, "initialize_xfer", side_effect=advance_per_group),
+        ):
+            work = first.write_batch(pairs, async_op=True, timeout=1.0)
+        self.assertAlmostEqual(work._works[0]._timeout, 1.0)
+        self.assertAlmostEqual(work._works[1]._timeout, 0.7)
+        work.wait()
+
+        # Expiring during remote metadata loading stops before starting anything.
+        clock.now = 0.0
+        add_remote = agent.add_remote_agent
+
+        def expire_on_load(*args, **kwargs):
+            result = add_remote(*args, **kwargs)
+            clock.now = 1.0
+            return result
+
+        with (
+            patch.object(_api, "time", clock),
+            patch.object(
+                agent, "add_remote_agent", side_effect=expire_on_load
+            ) as loads,
+            patch.object(agent, "initialize_xfer", wraps=initialize) as starts,
+        ):
+            with self.assertRaisesRegex(TimeoutError, "before dispatch"):
+                first.write_batch(pairs, timeout=0.5)
+        self.assertEqual(loads.call_count, 1)
+        self.assertEqual(starts.call_count, 0)
+
+    def test_batch_checks_metadata_before_dispatch(self):
+        first, source, targets, remotes = self.connect_peers()
+        view = source.to_view()
+        wrong = replace(remotes[1], metadata=remotes[0].metadata)
+        with self.assertRaisesRegex(ValueError, "different agent"):
+            first.write_batch([(view, remotes[0]), (view, wrong)])
+        self.assertEqual(targets[0].count_nonzero(), 0)
+
     def test_peer_validation(self):
         first, second, source, remote = self.registered_pair()
         with self.assertRaisesRegex(ValueError, "connected peer"):
@@ -999,6 +1252,194 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         # it so that the notification is sent.
         self.assertEqual(self._receive(second), [(first.peer_id, b"x")])
         self.assertTrue(work.wait(timedelta(seconds=30)))
+
+    def test_cancel_notification_wait_while_transport_is_busy(self):
+        first, second = self.make_transport_pair()
+        first.send_notification(second.peer_id, b"kept").wait()
+        started, release, drained = (threading.Event() for _ in range(3))
+        poll = second._agent.get_new_notifs
+
+        def bind():
+            started.set()
+            release.wait(5)
+            return b"metadata"
+
+        def drain(**kwargs):
+            batch = poll(**kwargs)
+            self.assertEqual(batch, {first.peer_id: [b"kept"]})
+            drained.set()
+            return batch
+
+        async def run():
+            waiter = asyncio.create_task(second.wait_notifications_async(timeout=30))
+            await asyncio.sleep(0)  # Start the wait while bind owns the lock.
+            self.assertEqual(await second.wait_notifications_async(timeout=0), [])
+            release.set()
+            # Cancel after the native poll and before the asyncio waiter resumes.
+            self.assertTrue(drained.wait(5))
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch.object(second._agent, "get_agent_metadata", side_effect=bind),
+            patch.object(second._agent, "get_new_notifs", side_effect=drain),
+        ):
+            owner = executor.submit(second.bind)
+            try:
+                self.assertTrue(started.wait(5))
+                asyncio.run(run())
+            finally:
+                release.set()
+            self.assertEqual(owner.result(), b"metadata")
+        # A later native failure cannot hide the already-staged message.
+        with patch.object(
+            second._agent, "get_new_notifs", side_effect=RuntimeError("poll failed")
+        ) as failed_poll:
+            self.assertEqual(
+                second.wait_notifications(timeout=0), [(first.peer_id, b"kept")]
+            )
+            failed_poll.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "poll failed"):
+                second.wait_notifications(timeout=0)
+        self.assertEqual(second.wait_notifications(timeout=0), [])
+
+    def test_sync_wait_claims_batch_staged_during_backoff(self):
+        sender, receiver = self.make_transport_pair()
+
+        def stage_on_wake(timeout):
+            sender.send_notification(receiver.peer_id, b"staged").wait()
+            receiver._stage_notifications()
+
+        with (
+            patch.object(receiver._progress_cv, "wait", side_effect=stage_on_wake),
+            patch.object(
+                receiver._agent,
+                "get_new_notifs",
+                wraps=receiver._agent.get_new_notifs,
+            ) as poll,
+        ):
+            self.assertEqual(
+                receiver.wait_notifications(timeout=5), [(sender.peer_id, b"staged")]
+            )
+        self.assertEqual(poll.call_count, 2)  # Initial empty poll and staging.
+
+    def test_staged_poll_error_lifetime(self):
+        _, receiver = self.make_transport_pair()
+
+        def fail_poll(agent, **kwargs):
+            raise RuntimeError("native poll failed")
+
+        agent_ref = weakref.ref(_Agent.agents.pop(receiver.peer_id))
+        with patch.object(_Agent, "get_new_notifs", fail_poll):
+            receiver._async_poll_requested = True
+            receiver.bind()  # The polling error belongs to the receiver.
+            with self.assertRaisesRegex(RuntimeError, "native poll failed"):
+                asyncio.run(receiver.wait_notifications_async(timeout=0))
+            receiver._async_poll_requested = True
+            receiver.bind()  # Nobody consumes this error before close.
+        receiver.close()
+        gc.collect()
+        self.assertIsNone(agent_ref())
+
+    def test_work_poll_services_a_contended_notification_wait(self):
+        receiver, sender, memory, remote = self.registered_pair()
+        with patch.object(receiver._agent, "transfer_state", "PROC"):
+            work = receiver.write(memory.to_view(), remote, async_op=True)
+        sender.send_notification(receiver.peer_id, b"work").wait()
+        entered, release = threading.Event(), threading.Event()
+
+        def check(handle):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return "DONE"
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch.object(receiver._agent, "check_xfer_state", side_effect=check),
+        ):
+            owner = executor.submit(work._poll)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(
+                    asyncio.run(receiver.wait_notifications_async(timeout=0.01)), []
+                )
+                self.assertFalse(owner.done())
+            finally:
+                release.set()
+            self.assertTrue(owner.result(timeout=5))
+        with patch.object(receiver._agent, "get_new_notifs") as poll:
+            self.assertEqual(
+                receiver.wait_notifications(timeout=0), [(sender.peer_id, b"work")]
+            )
+            poll.assert_not_called()
+
+    def test_cancelled_notification_waiter_releases_wakeup_slot(self):
+        sender, receiver = self.make_transport_pair()
+        sender.send_notification(receiver.peer_id, b"kept").wait()
+
+        async def run(owner):
+            def wait():
+                return asyncio.create_task(
+                    receiver.wait_notifications_async(timeout=30)
+                )
+
+            first = wait()
+            await asyncio.sleep(0)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+
+            loop = asyncio.get_running_loop()
+            # Suppress the followers' polling timers. Only the owner's callback
+            # can now make the designated waiter runnable.
+            with patch.object(loop, "call_later"):
+                followers = [wait(), wait()]
+                await asyncio.sleep(0)
+                with patch.object(
+                    loop, "call_soon_threadsafe", wraps=loop.call_soon_threadsafe
+                ) as wake:
+                    owner.submit(receiver.bind).result(timeout=5)
+                    self.assertEqual(wake.call_count, 1)
+            done, pending = await asyncio.wait(
+                followers, timeout=1, return_when=asyncio.FIRST_COMPLETED
+            )
+            self.assertEqual(done, {followers[0]})
+            self.assertEqual(followers[0].result(), [(sender.peer_id, b"kept")])
+            follower = pending.pop()
+            follower.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await follower
+            self.assertEqual(await receiver.wait_notifications_async(timeout=0), [])
+
+        with ThreadPoolExecutor(max_workers=1) as owner:
+            owner.submit(receiver._operation_lock.acquire).result()
+            try:
+                asyncio.run(run(owner))
+            finally:
+                owner.submit(receiver._operation_lock.release).result()
+
+    def test_close_fails_pending_async_notification_wait(self):
+        _, receiver = self.make_transport_pair()
+
+        async def run():
+            waiter = asyncio.create_task(
+                receiver.wait_notifications_async(timeout=0.05)
+            )
+            await asyncio.sleep(0)
+            # A timed-out close still rejects pending waits.
+            with self.assertRaises(TimeoutError):
+                await receiver.close_async(timeout=0)
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                await waiter
+
+        with ThreadPoolExecutor(max_workers=1) as owner:
+            owner.submit(receiver._operation_lock.acquire).result()
+            try:
+                asyncio.run(run())
+            finally:
+                owner.submit(receiver._operation_lock.release).result()
 
     def test_one_blocked_waiter_polls_and_close_fails_all(self):
         first, second = self.make_transport_pair()

@@ -3,16 +3,18 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections import deque
 from concurrent.futures import Future as _ThreadFuture
 from contextlib import asynccontextmanager, contextmanager
 from datetime import timedelta
 from importlib import import_module
-from threading import Condition, current_thread, RLock, Thread
-from typing import Any, cast, TYPE_CHECKING
+from threading import Condition, current_thread, Lock, RLock, Thread
+from typing import Any, cast, Literal, TYPE_CHECKING
 
 import torch
 
 from .._api import (
+    _remaining,
     MemoryView,
     MutableMemoryView,
     Notification,
@@ -41,6 +43,14 @@ if TYPE_CHECKING:
 _MAX_NOTIFICATION_SIZE = 4 << 10
 
 
+def _supported(device: torch.device) -> bool:
+    # CPU, or this process's accelerator.
+    if device.type == "cpu":
+        return True
+    accelerator = torch.accelerator.current_accelerator()
+    return accelerator is not None and device.type == accelerator.type
+
+
 def _load_backend() -> Any:
     try:
         return import_module("nixl")
@@ -50,6 +60,9 @@ def _load_backend() -> Any:
 
 def _agent_name(name: str | bytes) -> str:
     return name.decode() if isinstance(name, bytes) else name
+
+
+_Pair = tuple[NIXLMemoryView, NIXLRemoteBuffer]
 
 
 class NIXLTransport(Transport):
@@ -70,6 +83,13 @@ class NIXLTransport(Transport):
     arriving notifications, so a thread polls transfers that carry a
     notification, and ``wait_notifications`` polls for incoming ones with
     backoff.
+
+    Tensors must be on CPU or the current accelerator; which accelerators work
+    depends on the NIXL build.
+
+    ``write_batch`` and ``read_batch`` issue one NIXL request per remote agent
+    and pair of memory types, and load each remote registration's metadata once
+    per batch.
     """
 
     def __init__(
@@ -84,8 +104,8 @@ class NIXLTransport(Transport):
         timeout: float = 30.0,
     ) -> None:
         super().__init__(device)
-        if self.device is not None and self.device.type not in ("cpu", "cuda"):
-            raise ValueError("NIXL transport requires a CPU or CUDA device")
+        if self.device is not None and not _supported(self.device):
+            raise ValueError("NIXL transport requires a CPU or accelerator device")
         if not plugin:
             raise ValueError("plugin cannot be empty")
         if num_threads < 0:
@@ -126,11 +146,15 @@ class NIXLTransport(Transport):
         self._pending: dict[int, _NIXLWork] = {}
         self._operation_lock = RLock()
         self._name: str = self._agent.name
-        # Notification state, guarded by _operation_lock.
+        # Native polling is serialized by _operation_lock. Staged batches may
+        # also be claimed by an async caller without taking that lock.
         self._progress_cv = Condition(self._operation_lock)
         self._progress_thread: Thread | None = None
         self._notifying: set[_NIXLWork] = set()
-        self._received: list[Notification] = []
+        self._received: deque[list[Notification] | Exception] = deque()
+        self._async_poll_requested = False
+        self._async_waiter_slot = Lock()
+        self._async_waiter: asyncio.Future[None] | None = None
         # Whether a wait_notifications caller is polling NIXL for the others.
         self._draining = False
         # Lifecycle: open -> closing -> closed. Closing rejects new operations and
@@ -165,7 +189,7 @@ class NIXLTransport(Transport):
         try:
             yield
         finally:
-            self._operation_lock.release()
+            self._release_operation_lock()
 
     @asynccontextmanager
     async def _locked_async(self, deadline: float):
@@ -175,6 +199,13 @@ class NIXLTransport(Transport):
             await asyncio.sleep(0)
         try:
             yield
+        finally:
+            self._release_operation_lock()
+
+    def _release_operation_lock(self) -> None:
+        try:
+            if self._async_poll_requested:
+                self._stage_notifications()
         finally:
             self._operation_lock.release()
 
@@ -227,10 +258,10 @@ class NIXLTransport(Transport):
     def wait_notifications(self, *, timeout: float | None = None) -> list[Notification]:
         """See ``Transport.wait_notifications``.
 
-        This first takes the transport lock, which serializes NIXL calls, and
+        This takes the transport lock, which serializes NIXL calls, and
         waits up to the transport's default timeout for it whatever ``timeout``
         is, even ``timeout=0``, raising ``TimeoutError`` if it stays busy.
-        Returning early instead would let transfers starve asyncio waiters.
+        A previously staged batch is returned before polling the agent again.
         """
         timeout = self._timeout if timeout is None else timeout
         _validate_timeout(timeout)
@@ -238,10 +269,11 @@ class NIXLTransport(Transport):
         with self._locked(None):
             while True:
                 self._ensure_open()
-                self._drain_notifications()
+                if not self._received:
+                    self._drain_notifications()
                 remaining = deadline - time.monotonic()
-                if self._received or remaining <= 0:
-                    received, self._received = self._received, []
+                received = self._take_notifications()
+                if received or remaining <= 0:
                     return received
                 if self._draining:
                     # One waiter polls at a time, so waiters do not compete with
@@ -259,17 +291,113 @@ class NIXLTransport(Transport):
                         self._progress_cv.wait(min(delay, remaining))
                         delay = min(delay * 2, 1e-3)
                         self._ensure_open()
-                        self._drain_notifications()
+                        if not self._received:
+                            self._drain_notifications()
                 finally:
                     self._draining = False
                     self._progress_cv.notify_all()
 
+    def _take_notifications(self) -> list[Notification]:
+        try:
+            batch = self._received.popleft()
+        except IndexError:
+            return []
+        if isinstance(batch, Exception):
+            raise batch
+        return batch
+
+    async def wait_notifications_async(
+        self, *, timeout: float | None = None
+    ) -> list[Notification]:
+        """Yield while the native operation lock is busy.
+
+        With timeout=0, return a staged batch or poll once if the lock is free.
+        Cancellation leaves unclaimed batches available to another receiver.
+        """
+        timeout = self._timeout if timeout is None else timeout
+        _validate_timeout(timeout)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        delay = 1e-6
+        while True:
+            received = self._poll_notifications(request_stage=timeout != 0)
+            remaining = deadline - loop.time()
+            if received or remaining <= 0:
+                return received
+            await self._sleep_notification_poll(min(delay, remaining))
+            delay = min(delay * 2, 1e-3)
+
+    def _poll_notifications(self, *, request_stage: bool) -> list[Notification]:
+        self._ensure_open()
+        if self._received:
+            return self._take_notifications()
+        if self._operation_lock.acquire(blocking=False):
+            try:
+                self._async_poll_requested = False
+                self._ensure_open()
+                self._drain_notifications()
+            finally:
+                self._operation_lock.release()
+        elif request_stage:
+            # Ask the current native operation to stage one batch on release.
+            # A timer retries if the owner missed the request or only held the
+            # lock for progress bookkeeping.
+            self._async_poll_requested = True
+        return self._take_notifications()
+
+    async def _sleep_notification_poll(self, delay: float) -> None:
+        if self._received:
+            return
+        # One sleeper per endpoint (across event loops) gets the early wakeup.
+        if not self._async_poll_requested or not self._async_waiter_slot.acquire(False):
+            await asyncio.sleep(delay)
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            waiter = loop.create_future()
+            self._async_waiter = waiter
+            if not self._received:
+                timer = loop.call_later(delay, self._wake_notification_waiter, waiter)
+                try:
+                    await waiter
+                finally:
+                    timer.cancel()
+        finally:
+            self._async_waiter = None
+            self._async_waiter_slot.release()
+
+    @staticmethod
+    def _wake_notification_waiter(waiter: asyncio.Future[None]) -> None:
+        if not waiter.done():
+            waiter.set_result(None)
+
+    def _stage_notifications(self) -> None:
+        self._async_poll_requested = False
+        if not self._closed and not self._closing:
+            try:
+                self._drain_notifications()
+            except Exception as error:
+                self._received.append(error)
+            waiter = self._async_waiter
+            if self._received and waiter is not None:
+                try:
+                    waiter.get_loop().call_soon_threadsafe(
+                        self._wake_notification_waiter, waiter
+                    )
+                except RuntimeError:
+                    pass  # Its event loop closed before the wakeup.
+
     def _drain_notifications(self) -> None:
-        # Caller holds _operation_lock.
+        # Caller holds _operation_lock. Consumers can claim a staged batch
+        # without that lock; deque's append and popleft are thread-safe.
         notifications = self._agent.get_new_notifs(backends=[self._plugin])
-        for name, messages in notifications.items():
-            peer = _agent_name(name)
-            self._received += [Notification(peer, message) for message in messages]
+        if notifications:
+            batch = []
+            for name, messages in notifications.items():
+                peer = _agent_name(name)
+                batch.extend(Notification(peer, message) for message in messages)
+            if batch:
+                self._received.append(batch)
 
     def _start_progress(self) -> None:
         # Caller holds _operation_lock.
@@ -323,8 +451,8 @@ class NIXLTransport(Transport):
         if tensor.numel() == 0:
             raise ValueError("cannot register an empty tensor")
         self._check_device(tensor.device)
-        if tensor.device.type not in ("cpu", "cuda"):
-            raise ValueError("NIXL transport requires CPU or CUDA tensors")
+        if not _supported(tensor.device):
+            raise ValueError("NIXL transport requires CPU or accelerator tensors")
         length = tensor.numel() * tensor.element_size()
         key = tensor.data_ptr(), length, str(tensor.device)
         if registration := self._registrations.get(key):
@@ -337,7 +465,7 @@ class NIXLTransport(Transport):
             tensor.data_ptr(),
             length,
             max(tensor.get_device(), 0),
-            "VRAM" if tensor.is_cuda else "DRAM",
+            "DRAM" if tensor.device.type == "cpu" else "VRAM",
         )
         self._registrations[key] = registration
         _live_transports.add(self)
@@ -361,8 +489,9 @@ class NIXLTransport(Transport):
                     "memory is retained by CUDA stream transfers or graphs"
                 )
             if any(
-                work._buffers[0]._memory._registration is registration
+                view._memory._registration is registration
                 for work in self._pending.values()
+                for view in work._views
             ):
                 raise RuntimeError(
                     "memory has pending transfers; wait before unregistering"
@@ -434,11 +563,16 @@ class NIXLTransport(Transport):
                 raise ValueError("zero-byte transfers cannot carry notifications")
         local_buffer = cast(NIXLMemoryView, local_buffer)
         remote_buffer = cast(NIXLRemoteBuffer, remote_buffer)
-        registration = local_buffer._memory._registration
-        work = _NIXLWork(self, local_buffer, remote_buffer, timeout)
         if local_buffer.size() == 0:
+            work = _NIXLWork(self, [local_buffer], timeout)
             work._done = True
             return work
+        self._load_remote_agent(agent, remote_buffer)
+        work = self._prepare(agent, operation, [(local_buffer, remote_buffer)], timeout)
+        self._post(agent, work, notification)
+        return work
+
+    def _load_remote_agent(self, agent: Any, remote_buffer: NIXLRemoteBuffer) -> None:
         loaded_name = _agent_name(agent.add_remote_agent(remote_buffer.metadata))
         if loaded_name != remote_buffer.agent_name:
             # Keep agents loaded by other peers; they may have transfers in flight.
@@ -453,30 +587,34 @@ class NIXLTransport(Transport):
                     raise
                 self._remote_agents.remove(loaded_name)
             raise ValueError("remote buffer metadata names a different agent")
-        local_descs = agent.get_xfer_descs(
-            [
-                (
-                    registration.address + local_buffer._offset,
-                    local_buffer.size(),
-                    registration.device_id,
-                )
-            ],
-            mem_type=registration.memory_type,
-        )
-        remote_descs = agent.get_xfer_descs(
-            [(remote_buffer.address, local_buffer.size(), remote_buffer.device_id)],
-            mem_type=remote_buffer.memory_type,
-        )
+
+    def _prepare(
+        self, agent: Any, operation: str, pairs: list[_Pair], timeout: float | None
+    ) -> _NIXLWork:
+        """Create one request; all pairs share a remote agent and memory types."""
+        local_entries, remote_entries = [], []
+        for view, remote in pairs:
+            reg, size = view._memory._registration, view.size()
+            local_entries.append((reg.address + view._offset, size, reg.device_id))
+            remote_entries.append((remote.address, size, remote.device_id))
+        view, remote = pairs[0]
+        local_type = view._memory._registration.memory_type
+        local_descs = agent.get_xfer_descs(local_entries, mem_type=local_type)
+        remote_descs = agent.get_xfer_descs(remote_entries, mem_type=remote.memory_type)
+        work = _NIXLWork(self, [view for view, _ in pairs], timeout)
         # A request handle belongs to exactly one live Work. Reusing a handle
         # while its previous transfer is pending corrupts native request state.
         work._handle = agent.initialize_xfer(
             operation,
             local_descs,
             remote_descs,
-            remote_buffer.agent_name,
+            remote.agent_name,
             backends=[self._plugin],
         )
         work._descriptors = (local_descs, remote_descs)
+        return work
+
+    def _post(self, agent: Any, work: _NIXLWork, notification: bytes | None) -> None:
         self._transfers[id(work)] = work._handle
         self._pending[id(work)] = work
         _live_transports.add(self)
@@ -489,7 +627,6 @@ class NIXLTransport(Transport):
         if notification is not None:
             self._notifying.add(work)
             self._start_progress()
-        return work
 
     def _start(
         self,
@@ -558,6 +695,66 @@ class NIXLTransport(Transport):
             timeout=timeout,
             notification=notification,
         )
+
+    def _submit_batch(
+        self,
+        operation: Literal["WRITE", "READ"],
+        transfers: list[tuple[MemoryView, RemoteBuffer]],
+        deadline: float | None,
+    ) -> tuple[list[Work], Exception | None]:
+        with self._locked(_remaining(deadline)):
+            return self._submit_requests(operation, transfers, deadline)
+
+    def _submit_requests(
+        self,
+        operation: Literal["WRITE", "READ"],
+        transfers: list[tuple[MemoryView, RemoteBuffer]],
+        deadline: float | None,
+    ) -> tuple[list[Work], Exception | None]:
+        agent = self._ensure_open()
+        mutable = operation == "READ"
+        for local_buffer, remote_buffer in transfers:
+            self._check_transfer(local_buffer, remote_buffer, mutable=mutable)
+        # A NIXL descriptor list has one memory type, and a request one peer.
+        groups: dict[tuple[str, str, str], list[_Pair]] = {}
+        loaded: set[tuple[str, bytes]] = set()
+        for local_buffer, remote_buffer in transfers:
+            view = cast(NIXLMemoryView, local_buffer)
+            remote = cast(NIXLRemoteBuffer, remote_buffer)
+            if view.size() == 0:
+                continue
+            # Each remote registration carries its own partial metadata.
+            if (remote.agent_name, remote.metadata) not in loaded:
+                if _remaining(deadline) == 0:
+                    raise TimeoutError("transport batch timed out before dispatch")
+                self._load_remote_agent(agent, remote)
+                loaded.add((remote.agent_name, remote.metadata))
+            local_type = view._memory._registration.memory_type
+            key = (remote.agent_name, local_type, remote.memory_type)
+            groups.setdefault(key, []).append((view, remote))
+        # Requests start one at a time, without rollback: a request NIXL rejects
+        # stops dispatch and is reported after the started ones finish, per the
+        # backend-agnostic batch contract in Transport._transfer_batch.
+        works: list[Work] = []
+        for pairs in groups.values():
+            try:
+                remaining = _remaining(deadline)
+                if remaining == 0:
+                    raise TimeoutError("transport batch timed out before dispatch")
+                work = self._prepare(agent, operation, pairs, remaining)
+            except Exception as error:
+                if not works:
+                    raise
+                return works, error
+            self._post(agent, work, None)
+            works.append(work)
+            if work._error is not None:
+                if isinstance(work._error, Exception):
+                    return works, work._error
+                raise work._error
+            if work._state not in ("PROC", "DONE"):
+                return works, None
+        return works, None
 
     async def _transfer_async(
         self,
@@ -691,6 +888,8 @@ class NIXLTransport(Transport):
             self._remote_agents.remove(name)
         self._peers.clear()
         self._notifying.clear()
+        # A queued polling exception can keep the agent alive via its traceback.
+        self._received.clear()
         self._agent = None
         self._closed = True
         _live_transports.discard(self)
